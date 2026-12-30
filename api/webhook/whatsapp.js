@@ -31,9 +31,9 @@ async function generatePoliteReply(userMessage, ownerName, customNote, wasAbusiv
                 content: userMessage
             }
         ],
-        model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
-        temperature: 0.5,
-        max_tokens: 220
+        model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
+        temperature: 0.45,
+        max_tokens: 400
     });
 
     const raw = completion.choices?.[0]?.message?.content || '';

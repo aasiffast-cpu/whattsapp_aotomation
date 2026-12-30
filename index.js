@@ -50,7 +50,7 @@ try {
 const DASHBOARD_URL = (process.env.DASHBOARD_URL || '').trim().replace(/\/+$/, '');
 const BOT_API_SECRET = (process.env.BOT_API_SECRET || '').trim();
 const DEFAULT_OWNER_NAME = (process.env.OWNER_NAME || 'Asif').trim() || 'Asif';
-const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 const groq = process.env.GROQ_API_KEY ? new Groq({ apiKey: process.env.GROQ_API_KEY }) : null;
 
 let botStatus = 'starting'; // starting | waiting_qr | ready | offline
@@ -442,23 +442,28 @@ async function startWhatsAppClient() {
 
             let rawReply = '';
             if (groq) {
-                const completion = await groq.chat.completions.create({
-                    messages: [
-                        {
-                            role: 'system',
-                            content: buildPoliteSystemPrompt({
-                                ownerName: control.ownerName || DEFAULT_OWNER_NAME,
-                                customNote: control.customNote || '',
-                                wasAbusive
-                            })
-                        },
-                        ...conversationHistory
-                    ],
-                    model: GROQ_MODEL,
-                    temperature: 0.45,
-                    max_tokens: 240
-                });
-                rawReply = completion.choices?.[0]?.message?.content || '';
+                try {
+                    const completion = await groq.chat.completions.create({
+                        messages: [
+                            {
+                                role: 'system',
+                                content: buildPoliteSystemPrompt({
+                                    ownerName: control.ownerName || DEFAULT_OWNER_NAME,
+                                    customNote: control.customNote || '',
+                                    wasAbusive
+                                })
+                            },
+                            ...conversationHistory
+                        ],
+                        model: GROQ_MODEL,
+                        temperature: 0.45,
+                        max_tokens: 400
+                    });
+                    rawReply = completion.choices?.[0]?.message?.content || '';
+                } catch (aiErr) {
+                    console.error('Groq AI error (using polite fallback):', aiErr.message);
+                    rawReply = getPoliteFallback(userMessage, wasAbusive);
+                }
             } else {
                 rawReply = getPoliteFallback(userMessage, wasAbusive);
             }
