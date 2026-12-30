@@ -290,7 +290,7 @@ async function startWhatsAppClient() {
 
             const ownerName = control.ownerName || DEFAULT_OWNER_NAME;
             const callReply = getPoliteCallReply(ownerName);
-            await client.sendMessage(call.from, callReply);
+            await client.sendMessage(call.from, callReply, { sendSeen: false });
 
             await recordMessageLog({
                 senderId: call.from,
@@ -308,6 +308,17 @@ async function startWhatsAppClient() {
         }
     });
 
+    const processedMessageIds = new Set();
+
+    async function sendTextReply(to, msgObj, text) {
+        try {
+            return await client.sendMessage(to, text, { sendSeen: false });
+        } catch (firstErr) {
+            console.warn('Direct sendMessage fallback:', firstErr?.message || firstErr);
+            return await msgObj.reply(text);
+        }
+    }
+
     // Handle Incoming Messages
     client.on('message_create', async (msg) => {
         const from = msg.from || '';
@@ -317,8 +328,17 @@ async function startWhatsAppClient() {
 
         if (!isRealPerson || msg.fromMe) return;
 
+        const msgKey = msg.id?._serialized || `${from}_${msg.timestamp}_${msg.body}`;
+        if (processedMessageIds.has(msgKey)) return;
+        processedMessageIds.add(msgKey);
+        if (processedMessageIds.size > 500) {
+            const first = processedMessageIds.values().next().value;
+            processedMessageIds.delete(first);
+        }
+
         const isIncomingVoice = msg.type === 'audio' || msg.type === 'voice' || msg.type === 'ptt';
         let userMessage = msg.body || '';
+        console.log(`Incoming from ${from} (type=${msg.type}): "${userMessage}"`);
 
         // VOICE MESSAGE HANDLING (STT)
         if (msg.hasMedia && isIncomingVoice) {
@@ -367,19 +387,28 @@ async function startWhatsAppClient() {
         }
 
         try {
-            const chat = await msg.getChat();
-            const history = await chat.fetchMessages({ limit: 30 });
-            const conversationHistory = history
-                .filter((m) => m.body && m.body.trim() !== '')
-                .slice(-20)
-                .map((m) => ({
-                    role: m.fromMe ? 'assistant' : 'user',
-                    content: m.body
-                }));
+            let chat = null;
+            let history = [];
+            try {
+                chat = await msg.getChat();
+                history = await chat.fetchMessages({ limit: 30 });
+            } catch (chatErr) {
+                console.warn('Chat/history fetch skipped:', chatErr?.message || chatErr);
+            }
+
+            const conversationHistory = history.length > 0
+                ? history
+                    .filter((m) => m.body && m.body.trim() !== '')
+                    .slice(-20)
+                    .map((m) => ({
+                        role: m.fromMe ? 'assistant' : 'user',
+                        content: m.body
+                    }))
+                : [{ role: 'user', content: userMessage }];
 
             // Resend / Forward previous data politely
             const isRequestToResend = /dobara|phir se|resend|send again|wapis bhej|wapas bhej|dubara|forward|screenshot|ss |screen shot/i.test(userMessage.toLowerCase());
-            if (isRequestToResend) {
+            if (isRequestToResend && history.length > 0) {
                 const targetMsg = history
                     .slice()
                     .reverse()
@@ -389,7 +418,7 @@ async function startWhatsAppClient() {
                     const replyText = isUrduScript(userMessage)
                         ? 'جی بالکل، میں ابھی دوبارہ بھیج رہا ہوں۔'
                         : 'Ji bilkul, main abhi dobara send kar raha hun.';
-                    await msg.reply(replyText);
+                    await sendTextReply(from, msg, replyText);
                     await new Promise((resolve) => setTimeout(resolve, 1200));
                     await targetMsg.forward(from);
 
@@ -406,8 +435,10 @@ async function startWhatsAppClient() {
             }
 
             // Natural typing delay
-            await chat.sendStateTyping().catch(() => {});
-            await new Promise((resolve) => setTimeout(resolve, 1500));
+            if (chat) {
+                await chat.sendStateTyping().catch(() => {});
+            }
+            await new Promise((resolve) => setTimeout(resolve, 1200));
 
             let rawReply = '';
             if (groq) {
@@ -474,17 +505,17 @@ async function startWhatsAppClient() {
                     });
 
                     const media = MessageMedia.fromFilePath(finalOgg);
-                    await client.sendMessage(from, media, { sendAudioAsVoice: true });
+                    await client.sendMessage(from, media, { sendAudioAsVoice: true, sendSeen: false });
 
                     tempMp3s.forEach((f) => { if (fs.existsSync(f)) fs.unlinkSync(f); });
                     if (fs.existsSync(tempOgg)) fs.unlinkSync(tempOgg);
                     if (fs.existsSync(finalOgg)) fs.unlinkSync(finalOgg);
                 } catch (ttsErr) {
                     console.error('Voice TTS fallback to text:', ttsErr.message);
-                    await msg.reply(responseText);
+                    await sendTextReply(from, msg, responseText);
                 }
             } else {
-                await msg.reply(responseText);
+                await sendTextReply(from, msg, responseText);
             }
 
             await recordMessageLog({
@@ -498,7 +529,7 @@ async function startWhatsAppClient() {
 
             console.log(`Polite reply sent to ${senderMeta.senderName}: "${responseText}"`);
         } catch (error) {
-            console.error('Message handling error:', error.message);
+            console.error('Message handling error:', error?.stack || error?.message || error);
         }
     });
 
