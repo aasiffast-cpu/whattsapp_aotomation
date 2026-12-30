@@ -98,7 +98,7 @@ async function syncHeartbeat(extra = {}) {
         try {
             await axios.post(`${DASHBOARD_URL}/api/bot/heartbeat`, payload, {
                 headers: getSyncHeaders(),
-                timeout: 8000
+                timeout: 15000
             });
         } catch (err) {
             console.warn('Heartbeat sync warning:', err.message);
@@ -309,6 +309,7 @@ async function startWhatsAppClient() {
     });
 
     const processedMessageIds = new Set();
+    const stickerReplyCooldown = new Map(); // chatJid -> timestamp
 
     async function sendTextReply(to, msgObj, text) {
         try {
@@ -317,6 +318,36 @@ async function startWhatsAppClient() {
             console.warn('Direct sendMessage fallback:', firstErr?.message || firstErr);
             return await msgObj.reply(text);
         }
+    }
+
+    async function sendFallbackAndLog(from, msg, incomingLabel, replyText, type = 'text') {
+        const control = await getActiveControl();
+        const senderMeta = await resolveSenderMeta(msg, from);
+        if (control.paused) {
+            await recordMessageLog({
+                ...senderMeta,
+                incomingMessage: incomingLabel,
+                replyMessage: '[Bot Paused — Auto-reply nahi bheja gaya]',
+                type,
+                flaggedAbusive: false,
+                timestamp: new Date().toISOString()
+            });
+            return;
+        }
+        try {
+            await sendTextReply(from, msg, replyText);
+            console.log(`Fallback polite reply sent to ${senderMeta.senderName}: "${replyText}"`);
+        } catch (sendErr) {
+            console.error('Fallback send error:', sendErr?.stack || sendErr?.message || sendErr);
+        }
+        await recordMessageLog({
+            ...senderMeta,
+            incomingMessage: incomingLabel,
+            replyMessage: replyText,
+            type,
+            flaggedAbusive: false,
+            timestamp: new Date().toISOString()
+        });
     }
 
     // Handle Incoming Messages
@@ -340,16 +371,31 @@ async function startWhatsAppClient() {
         let userMessage = msg.body || '';
         console.log(`Incoming from ${from} (type=${msg.type}): "${userMessage}"`);
 
-        // VOICE MESSAGE HANDLING (STT)
+        // STICKER HANDLING (polite reply with 30s cooldown per chat)
+        if (msg.type === 'sticker') {
+            const lastAt = stickerReplyCooldown.get(from) || 0;
+            if (Date.now() - lastAt < 30000) return;
+            stickerReplyCooldown.set(from, Date.now());
+            const replyText = 'Shukriya aapke sticker ka! Agar koi kaam ya baat ho to meharbani farma kar message likh dein, main hazir hun.';
+            await sendFallbackAndLog(from, msg, '[Sticker]', replyText, 'text');
+            return;
+        }
+
+        // VOICE MESSAGE HANDLING (STT with polite fallback if media download fails)
         if (msg.hasMedia && isIncomingVoice) {
             if (!groq) {
                 console.warn('GROQ_API_KEY missing: cannot transcribe voice note.');
+                const replyText = 'Assalam-o-Alaikum, aapka voice note mil gaya hai. Meharbani farma kar text mein message bhej dein, main foran jawab dunga. Shukriya!';
+                await sendFallbackAndLog(from, msg, '[Voice Note]', replyText, 'voice');
                 return;
             }
             console.log(`Voice note from ${from}. Transcribing...`);
             const tempInput = path.join(__dirname, `temp_in_${Date.now()}.ogg`);
             try {
                 const media = await msg.downloadMedia();
+                if (!media || !media.data) {
+                    throw new Error('WhatsApp media download returned empty');
+                }
                 fs.writeFileSync(tempInput, Buffer.from(media.data, 'base64'));
 
                 const transcription = await groq.audio.transcriptions.create({
@@ -360,7 +406,9 @@ async function startWhatsAppClient() {
                 userMessage = transcription.text || '';
                 console.log(`Transcribed: "${userMessage}"`);
             } catch (err) {
-                console.error('Transcription error:', err.message);
+                console.error('Transcription error:', err?.message || err);
+                const replyText = 'Assalam-o-Alaikum, aapka voice note mil gaya hai lekin is waqt technical wajah se main isay sun nahi pa raha hun. Meharbani farma kar apna message text mein bhej dein, main foran polite reply karunga. Shukriya!';
+                await sendFallbackAndLog(from, msg, '[Voice Note — could not transcribe]', replyText, 'voice');
                 return;
             } finally {
                 if (fs.existsSync(tempInput)) fs.unlinkSync(tempInput);
