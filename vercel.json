@@ -1,5 +1,9 @@
 {
   "version": 2,
+  "framework": null,
+  "buildCommand": "",
+  "outputDirectory": "public",
+  "installCommand": "npm install --omit=optional",
   "build": {
     "env": {
       "PUPPETEER_SKIP_DOWNLOAD": "true",
@@ -10,9 +14,5 @@
     "api/**/*.js": {
       "maxDuration": 30
     }
-  },
-  "routes": [
-    { "src": "/api/(.*)", "dest": "/api/$1" },
-    { "src": "/(.*)", "dest": "/public/$1" }
-  ]
+  }
 }
