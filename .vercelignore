@@ -1,0 +1,11 @@
+node_modules
+.env
+.wwebjs_auth
+.wwebjs_cache
+data
+*.png
+temp_*.mp3
+temp_*.ogg
+final_*.ogg
+Launch_Bot.bat
+Dockerfile

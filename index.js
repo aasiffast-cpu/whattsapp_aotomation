@@ -3,302 +3,512 @@ const qrcode = require('qrcode-terminal');
 const QRCode = require('qrcode');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
 const Groq = require('groq-sdk');
 const googleTTS = require('google-tts-api');
 const axios = require('axios');
 const ffmpeg = require('fluent-ffmpeg');
 require('dotenv').config();
 
+// Enable persistent local JSON storage when running standalone dashboard locally
+if (!process.env.LOCAL_DATA_FILE) {
+    process.env.LOCAL_DATA_FILE = path.join(__dirname, 'data', 'dashboard_data.json');
+}
+
+const {
+    isUrduScript,
+    isRudeOrAbusive,
+    buildPoliteSystemPrompt,
+    getPoliteFallback,
+    sanitizePoliteReply,
+    getPoliteCallReply
+} = require('./lib/politeGuard');
+
+const localStore = require('./api/_store');
+const logsHandler = require('./api/logs');
+const heartbeatHandler = require('./api/bot/heartbeat');
+const controlHandler = require('./api/bot/control');
+const authHandler = require('./api/auth');
+
 // Try to use static ffmpeg if available (for local Windows), otherwise use system path (for Railway/Linux)
 try {
     const ffmpegPath = require('ffmpeg-static');
     const ffprobePath = require('ffprobe-static').path;
-    
+
     if (ffmpegPath && ffprobePath) {
-        process.env.FFMPEG_PATH = ffmpegPath; // Set globally
+        process.env.FFMPEG_PATH = ffmpegPath;
         ffmpeg.setFfmpegPath(ffmpegPath);
         ffmpeg.setFfprobePath(ffprobePath);
-        console.log(`✅ FFmpeg Path: ${ffmpegPath}`);
-        console.log(`✅ FFprobe Path: ${ffprobePath}`);
+        console.log(`FFmpeg Path: ${ffmpegPath}`);
     } else {
         throw new Error('Static binaries not properly loaded');
     }
-} catch (e) {
-    console.log('📡 Using system FFmpeg/FFprobe (Static binaries not found or failed).');
+} catch {
+    console.log('Using system FFmpeg/FFprobe (static binaries not found).');
 }
 
-// Initialize Groq AI
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+const DASHBOARD_URL = (process.env.DASHBOARD_URL || '').trim().replace(/\/+$/, '');
+const BOT_API_SECRET = (process.env.BOT_API_SECRET || '').trim();
+const DEFAULT_OWNER_NAME = (process.env.OWNER_NAME || 'Asif').trim() || 'Asif';
+const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+const groq = process.env.GROQ_API_KEY ? new Groq({ apiKey: process.env.GROQ_API_KEY }) : null;
 
-// Health Check & QR Server for Railway
-const http = require('http');
-const port = process.env.PORT || 3000;
-http.createServer((req, res) => {
-    if (req.url === '/qr') {
+let botStatus = 'starting'; // starting | waiting_qr | ready | offline
+let currentQrDataUrl = null;
+let connectedInfo = { phone: null, pushname: null };
+
+// Helper: headers for remote Vercel dashboard sync
+function getSyncHeaders() {
+    const headers = { 'Content-Type': 'application/json' };
+    if (BOT_API_SECRET) headers['x-bot-secret'] = BOT_API_SECRET;
+    return headers;
+}
+
+async function getActiveControl() {
+    if (DASHBOARD_URL) {
+        try {
+            const resp = await axios.get(`${DASHBOARD_URL}/api/bot/control`, {
+                headers: getSyncHeaders(),
+                timeout: 6000
+            });
+            if (resp.data && resp.data.control) {
+                return resp.data.control;
+            }
+        } catch (err) {
+            console.warn('Control sync warning:', err.message);
+        }
+    }
+    return localStore.getControl();
+}
+
+async function syncHeartbeat(extra = {}) {
+    const payload = {
+        status: extra.status || botStatus,
+        phone: extra.phone !== undefined ? extra.phone : connectedInfo.phone,
+        pushname: extra.pushname !== undefined ? extra.pushname : connectedInfo.pushname,
+        qrDataUrl: extra.qrDataUrl !== undefined ? extra.qrDataUrl : currentQrDataUrl,
+        mode: 'worker',
+        note: extra.note || ''
+    };
+
+    // Always update local store too so localhost:PORT dashboard stays live
+    await localStore.setHeartbeat(payload).catch(() => {});
+
+    if (DASHBOARD_URL) {
+        try {
+            await axios.post(`${DASHBOARD_URL}/api/bot/heartbeat`, payload, {
+                headers: getSyncHeaders(),
+                timeout: 8000
+            });
+        } catch (err) {
+            console.warn('Heartbeat sync warning:', err.message);
+        }
+    }
+}
+
+async function recordMessageLog(entry) {
+    // Save locally
+    await localStore.addLog(entry).catch((err) => {
+        console.error('Local log save error:', err.message);
+    });
+
+    // Push to live Vercel Dashboard if configured
+    if (DASHBOARD_URL) {
+        try {
+            await axios.post(`${DASHBOARD_URL}/api/logs`, entry, {
+                headers: getSyncHeaders(),
+                timeout: 8000
+            });
+        } catch (err) {
+            console.warn('Remote dashboard log sync error:', err.message);
+        }
+    }
+}
+
+function formatPhoneFromJid(jid = '') {
+    const clean = String(jid).split('@')[0] || '';
+    return clean ? `+${clean}` : '';
+}
+
+async function resolveSenderMeta(msg, fallbackJid) {
+    let senderName = '';
+    let senderPhone = formatPhoneFromJid(fallbackJid);
+
+    try {
+        const contact = await msg.getContact();
+        if (contact) {
+            senderName = contact.name || contact.pushname || contact.shortName || '';
+            if (contact.number) senderPhone = `+${contact.number}`;
+        }
+    } catch {
+        // Ignore contact lookup failure
+    }
+
+    if (!senderName) {
+        senderName = msg._data?.notifyName || senderPhone || 'Unknown Contact';
+    }
+
+    return {
+        senderId: fallbackJid,
+        senderName: String(senderName).trim(),
+        senderPhone: String(senderPhone).trim()
+    };
+}
+
+// Local HTTP server: serves the exact same Dashboard UI + API routes + /qr
+const port = Number(process.env.PORT || 3000);
+const publicIndexPath = path.join(__dirname, 'public', 'index.html');
+
+const server = http.createServer(async (req, res) => {
+    const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = parsedUrl.pathname;
+
+    // API routes (for standalone local usage)
+    if (pathname === '/api/logs') return logsHandler(req, res);
+    if (pathname === '/api/bot/heartbeat') return heartbeatHandler(req, res);
+    if (pathname === '/api/bot/control') return controlHandler(req, res);
+    if (pathname === '/api/auth') return authHandler(req, res);
+
+    if (pathname === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, status: botStatus, dashboardSync: Boolean(DASHBOARD_URL) }));
+    }
+
+    if (pathname === '/qr') {
         const qrPath = path.join(__dirname, 'SCAN_THIS_QR_CODE.png');
         if (fs.existsSync(qrPath)) {
             res.writeHead(200, { 'Content-Type': 'image/png' });
             return res.end(fs.readFileSync(qrPath));
-        } else {
-            res.writeHead(200, { 'Content-Type': 'text/plain' });
-            return res.end('QR not ready. Refresh in 5s.');
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(botStatus === 'ready' ? 'WhatsApp already connected!' : 'QR not ready yet. Refresh in 5s.');
+    }
+
+    if (pathname === '/' || pathname === '/index.html') {
+        if (fs.existsSync(publicIndexPath)) {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            return res.end(fs.readFileSync(publicIndexPath));
         }
     }
-    res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('Bot Active. Go to /qr');
-}).listen(port, '0.0.0.0');
 
-// Initialize WhatsApp Client
-const client = new Client({
-    authStrategy: new LocalAuth(),
-    puppeteer: {
-        headless: true,
-        executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
-        args: [
-            '--no-sandbox',
-            '--disable-setuid-sandbox',
-            '--disable-dev-shm-usage',
-            '--no-zygote',
-            '--disable-gpu'
-        ]
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+});
+
+server.listen(port, '0.0.0.0', () => {
+    console.log(`Dashboard & QR server running on http://localhost:${port}`);
+    if (DASHBOARD_URL) {
+        console.log(`Live Vercel Dashboard Sync ENABLED -> ${DASHBOARD_URL}`);
+    } else {
+        console.log('Running in standalone mode (set DASHBOARD_URL to sync with Vercel).');
     }
 });
 
-// QR Code handling
-client.on('qr', async (qr) => {
-    console.log('\n--- SCAN THIS QR CODE ---');
-    qrcode.generate(qr, { small: true });
-    
-    const qrImagePath = path.join(__dirname, 'SCAN_THIS_QR_CODE.png');
-    try {
-        await QRCode.toFile(qrImagePath, qr, {
-            color: { dark: '#000000', light: '#FFFFFF' },
-            width: 500,
-            margin: 2
-        });
-        console.log(`✅ QR Code image updated at: ${qrImagePath}`);
-    } catch (err) {
-        console.error('❌ Failed to save QR image:', err);
-    }
-});
+// Send periodic heartbeat every 20s so Vercel dashboard knows worker is alive
+const heartbeatTimer = setInterval(() => {
+    syncHeartbeat().catch(() => {});
+}, 20000);
+heartbeatTimer.unref?.();
 
-client.on('ready', () => {
-    const qrImagePath = path.join(__dirname, 'SCAN_THIS_QR_CODE.png');
-    if (fs.existsSync(qrImagePath)) fs.unlinkSync(qrImagePath);
-    console.log('\n✅ WhatsApp Bot is Ready! (Voice & Language Fix Applied)');
-});
+async function startWhatsAppClient() {
+    const client = new Client({
+        authStrategy: new LocalAuth(),
+        puppeteer: {
+            headless: true,
+            executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+            args: [
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--no-zygote',
+                '--disable-gpu'
+            ]
+        }
+    });
 
-// Handle Incoming Calls
-client.on('incoming_call', async (call) => {
-    console.log(`📞 Call from ${call.from} - Replying as Asif...`);
-    await client.sendMessage(call.from, "Asif bol raha hun. Abhi busy hun call attend nahi kar sakta, driving kar raha hun ya kahin phansa hun. Please voice note ya message bhej dein, main foran dekh kar reply karunga. 🙏");
-});
+    client.on('qr', async (qr) => {
+        console.log('\n--- SCAN THIS QR CODE ---');
+        qrcode.generate(qr, { small: true });
 
-// Handle Incoming Messages
-client.on('message_create', async (msg) => {
-    console.log(`📡 Message event: from ${msg.from} (fromMe: ${msg.fromMe})`);
-    
-    const from = msg.from;
-    const isRealPerson = (from.endsWith('@c.us') || from.endsWith('@lid')) &&
-                         !from.includes('@newsletter') &&
-                         from !== 'status@broadcast';
-
-    if (!isRealPerson) {
-        console.log(`⚠️ Ignored: Not a real person chat.`);
-        return;
-    }
-    
-    if (msg.fromMe) {
-        console.log(`⚠️ Ignored: Message is from the bot account itself.`);
-        return;
-    }
-
-    console.log(`🔍 Processing message from ${from}... (Type: ${msg.type}, hasMedia: ${msg.hasMedia})`);
-    let userMessage = msg.body;
-
-    // VOICE MESSAGE HANDLING (STT)
-    const isIncomingVoice = (msg.type === 'audio' || msg.type === 'voice' || msg.type === 'ptt');
-    if (msg.hasMedia && isIncomingVoice) {
-        console.log(`🎙️ Voice note from ${from}. Transcribing...`);
+        const qrImagePath = path.join(__dirname, 'SCAN_THIS_QR_CODE.png');
         try {
-            const media = await msg.downloadMedia();
-            const tempInput = path.join(__dirname, `temp_in_${Date.now()}.ogg`);
-            fs.writeFileSync(tempInput, Buffer.from(media.data, 'base64'));
-
-            const transcription = await groq.audio.transcriptions.create({
-                file: fs.createReadStream(tempInput),
-                model: "whisper-large-v3",
-                language: "ur",
+            await QRCode.toFile(qrImagePath, qr, {
+                color: { dark: '#000000', light: '#FFFFFF' },
+                width: 480,
+                margin: 2
             });
-
-            userMessage = transcription.text;
-            console.log(`📝 Transcribed: "${userMessage}"`);
-            if (fs.existsSync(tempInput)) fs.unlinkSync(tempInput);
+            currentQrDataUrl = await QRCode.toDataURL(qr, {
+                color: { dark: '#000000', light: '#FFFFFF' },
+                width: 360,
+                margin: 2
+            });
+            botStatus = 'waiting_qr';
+            console.log(`QR Code saved at: ${qrImagePath}`);
+            await syncHeartbeat({
+                status: 'waiting_qr',
+                qrDataUrl: currentQrDataUrl,
+                note: 'WhatsApp link karne ke liye QR scan karein.'
+            });
         } catch (err) {
-            console.error('❌ Transcription Error:', err.message);
+            console.error('Failed to generate QR image:', err.message);
+        }
+    });
+
+    client.on('ready', async () => {
+        const qrImagePath = path.join(__dirname, 'SCAN_THIS_QR_CODE.png');
+        if (fs.existsSync(qrImagePath)) fs.unlinkSync(qrImagePath);
+
+        botStatus = 'ready';
+        currentQrDataUrl = null;
+        connectedInfo = {
+            phone: client.info?.wid?.user ? `+${client.info.wid.user}` : null,
+            pushname: client.info?.pushname || DEFAULT_OWNER_NAME
+        };
+
+        console.log('\nWhatsApp Polite AI Bot is Ready!');
+        await syncHeartbeat({
+            status: 'ready',
+            qrDataUrl: null,
+            note: 'Bot connected hai aur polite replies active hain.'
+        });
+    });
+
+    client.on('disconnected', async (reason) => {
+        console.warn('WhatsApp disconnected:', reason);
+        botStatus = 'offline';
+        await syncHeartbeat({
+            status: 'offline',
+            note: `Disconnected: ${reason}`
+        });
+    });
+
+    // Handle Incoming Calls politely
+    client.on('incoming_call', async (call) => {
+        try {
+            const control = await getActiveControl();
+            if (control.paused) return;
+
+            const ownerName = control.ownerName || DEFAULT_OWNER_NAME;
+            const callReply = getPoliteCallReply(ownerName);
+            await client.sendMessage(call.from, callReply);
+
+            await recordMessageLog({
+                senderId: call.from,
+                senderPhone: formatPhoneFromJid(call.from),
+                senderName: formatPhoneFromJid(call.from) || 'Incoming Caller',
+                incomingMessage: '[Incoming WhatsApp Call]',
+                replyMessage: callReply,
+                type: 'call',
+                flaggedAbusive: false,
+                timestamp: new Date().toISOString()
+            });
+            console.log(`Polite call reply sent to ${call.from}`);
+        } catch (err) {
+            console.error('Incoming call reply error:', err.message);
+        }
+    });
+
+    // Handle Incoming Messages
+    client.on('message_create', async (msg) => {
+        const from = msg.from || '';
+        const isRealPerson = (from.endsWith('@c.us') || from.endsWith('@lid'))
+            && !from.includes('@newsletter')
+            && from !== 'status@broadcast';
+
+        if (!isRealPerson || msg.fromMe) return;
+
+        const isIncomingVoice = msg.type === 'audio' || msg.type === 'voice' || msg.type === 'ptt';
+        let userMessage = msg.body || '';
+
+        // VOICE MESSAGE HANDLING (STT)
+        if (msg.hasMedia && isIncomingVoice) {
+            if (!groq) {
+                console.warn('GROQ_API_KEY missing: cannot transcribe voice note.');
+                return;
+            }
+            console.log(`Voice note from ${from}. Transcribing...`);
+            const tempInput = path.join(__dirname, `temp_in_${Date.now()}.ogg`);
+            try {
+                const media = await msg.downloadMedia();
+                fs.writeFileSync(tempInput, Buffer.from(media.data, 'base64'));
+
+                const transcription = await groq.audio.transcriptions.create({
+                    file: fs.createReadStream(tempInput),
+                    model: 'whisper-large-v3',
+                    language: 'ur'
+                });
+                userMessage = transcription.text || '';
+                console.log(`Transcribed: "${userMessage}"`);
+            } catch (err) {
+                console.error('Transcription error:', err.message);
+                return;
+            } finally {
+                if (fs.existsSync(tempInput)) fs.unlinkSync(tempInput);
+            }
+        }
+
+        if (!userMessage || userMessage.trim() === '') return;
+
+        const control = await getActiveControl();
+        const senderMeta = await resolveSenderMeta(msg, from);
+        const wasAbusive = isRudeOrAbusive(userMessage);
+
+        // Respect Pause toggle from Dashboard
+        if (control.paused) {
+            await recordMessageLog({
+                ...senderMeta,
+                incomingMessage: userMessage,
+                replyMessage: '[Bot Paused — Auto-reply nahi bheja gaya]',
+                type: isIncomingVoice ? 'voice' : 'text',
+                flaggedAbusive: wasAbusive,
+                timestamp: new Date().toISOString()
+            });
             return;
         }
-    }
 
-    if (!userMessage || userMessage.trim() === '') return;
-    console.log(`📩 Message from ${from}: "${userMessage}"`);
+        try {
+            const chat = await msg.getChat();
+            const history = await chat.fetchMessages({ limit: 30 });
+            const conversationHistory = history
+                .filter((m) => m.body && m.body.trim() !== '')
+                .slice(-20)
+                .map((m) => ({
+                    role: m.fromMe ? 'assistant' : 'user',
+                    content: m.body
+                }));
 
-    try {
-        const chat = await msg.getChat();
-        const history = await chat.fetchMessages({ limit: 40 });
-        const conversationHistory = history
-            .filter(m => m.body && m.body.trim() !== '')
-            .map(m => ({
-                role: m.fromMe ? 'assistant' : 'user',
-                content: m.body
-            }));
+            // Resend / Forward previous data politely
+            const isRequestToResend = /dobara|phir se|resend|send again|wapis bhej|wapas bhej|dubara|forward|screenshot|ss |screen shot/i.test(userMessage.toLowerCase());
+            if (isRequestToResend) {
+                const targetMsg = history
+                    .slice()
+                    .reverse()
+                    .find((m) => m.id.id !== msg.id.id && (m.hasMedia || (m.body && m.body.length > 50)));
 
-        // CHECK FOR RESEND / FORWARD REQUESTS
-        const userMessageLower = userMessage.toLowerCase();
-        const isRequestToResend = /dobara|phir se|resend|send again|wapis bhej|wapas bhej|dubara|forward|screenshot|ss |screen shot/i.test(userMessageLower);
-        if (isRequestToResend) {
-            console.log(`🔄 User requested to resend/forward previous data...`);
-            // Find the most recent media message or long message in the history (excluding the current message)
-            const targetMsg = history
-                .slice()
-                .reverse()
-                .find(m => m.id.id !== msg.id.id && (m.hasMedia || (m.body && m.body.length > 50)));
-
-            if (targetMsg) {
-                console.log(`📦 Found message to forward: ${targetMsg.id.id}`);
-                try {
-                    // Send a natural human-like confirmation reply first
-                    const isUrduScript = /[\u0600-\u06FF]/.test(userMessage);
-                    const replyText = isUrduScript ? "جی ابھی بھیجتا ہوں" : "Ji abhi send karta hun";
+                if (targetMsg) {
+                    const replyText = isUrduScript(userMessage)
+                        ? 'جی بالکل، میں ابھی دوبارہ بھیج رہا ہوں۔'
+                        : 'Ji bilkul, main abhi dobara send kar raha hun.';
                     await msg.reply(replyText);
-                    console.log(`✅ Sent text confirmation reply.`);
-
-                    // Wait a second to feel natural, then forward the actual message
-                    await new Promise(resolve => setTimeout(resolve, 1500));
+                    await new Promise((resolve) => setTimeout(resolve, 1200));
                     await targetMsg.forward(from);
-                    console.log(`✅ Successfully forwarded previous message.`);
-                    return; // Done
-                } catch (err) {
-                    console.error(`❌ Failed to forward message:`, err.message);
+
+                    await recordMessageLog({
+                        ...senderMeta,
+                        incomingMessage: userMessage,
+                        replyMessage: `${replyText} [Previous message/media forwarded]`,
+                        type: 'forward',
+                        flaggedAbusive: wasAbusive,
+                        timestamp: new Date().toISOString()
+                    });
+                    return;
                 }
             }
-        }
 
-        await new Promise(res => setTimeout(res, 2000));
+            // Natural typing delay
+            await chat.sendStateTyping().catch(() => {});
+            await new Promise((resolve) => setTimeout(resolve, 1500));
 
-        const completion = await groq.chat.completions.create({
-            messages: [
-                {
-                    role: 'system',
-                    content: `Your name is ASIF. You are a real person from Pakistan chatting on WhatsApp.
-STRICT RULES:
-1. Always talk as ASIF. 
-2. Match the user's language and tone/vibe EXACTLY (Roman Urdu -> Roman Urdu, Urdu Script -> Urdu Script, English -> English).
-3. If the user uses swearing/slang (gali), respond in the exact same casual/aggressive tone (gali ka jawab usi tarah aggressive ya slang me do). Match their energy perfectly.
-4. Keep replies extremely casual, natural, and short (1-2 sentences max, like a real WhatsApp text). Never use formal grammar.
-5. Do NOT put trailing dots (full stops) or question marks at the very end of your messages.
-6. NEVER reveal you are an AI. You are a human named Asif.`
-                },
-                ...conversationHistory
-            ],
-            model: 'llama-3.3-70b-versatile',
-            temperature: 0.8,
-        });
-
-        let responseText = completion.choices[0]?.message?.content || "Theek hai!";
-        
-        // Remove all dots/full-stops completely (both end and middle) to keep it extremely casual
-        responseText = responseText.replace(/\./g, '');
-        
-        // Remove all question marks and exclamation marks completely
-        responseText = responseText.replace(/[\?\!]+/g, '');
-        
-        responseText = responseText.trim();
-
-        // CONDITIONAL REPLY: Voice for Voice, Text for Text
-        if (isIncomingVoice) {
-            console.log(`🗣️ Generating detailed voice reply...`);
-            try {
-                const cleanText = responseText.replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu, '');
-                const isUrduScript = /[\u0600-\u06FF]/.test(cleanText);
-                const ttsLang = isUrduScript ? 'ur' : 'en-US';
-
-                const chunks = googleTTS.getAllAudioUrls(cleanText, {
-                    lang: ttsLang,
-                    slow: false,
-                    host: 'https://translate.google.com',
+            let rawReply = '';
+            if (groq) {
+                const completion = await groq.chat.completions.create({
+                    messages: [
+                        {
+                            role: 'system',
+                            content: buildPoliteSystemPrompt({
+                                ownerName: control.ownerName || DEFAULT_OWNER_NAME,
+                                customNote: control.customNote || '',
+                                wasAbusive
+                            })
+                        },
+                        ...conversationHistory
+                    ],
+                    model: GROQ_MODEL,
+                    temperature: 0.45,
+                    max_tokens: 240
                 });
+                rawReply = completion.choices?.[0]?.message?.content || '';
+            } else {
+                rawReply = getPoliteFallback(userMessage, wasAbusive);
+            }
 
-                const tempMp3s = [];
-                const tempOgg = path.join(__dirname, `temp_${Date.now()}.ogg`);
-                const finalOgg = path.join(__dirname, `final_${Date.now()}.ogg`);
+            // Hard zero-abuse safety filter on every outgoing reply
+            const responseText = sanitizePoliteReply(rawReply, userMessage, wasAbusive);
 
-                for (let i = 0; i < chunks.length; i++) {
-                    const tempMp3 = path.join(__dirname, `temp_${Date.now()}_${i}.mp3`);
-                    const response = await axios.get(chunks[i].url, { responseType: 'arraybuffer' });
-                    fs.writeFileSync(tempMp3, Buffer.from(response.data));
-                    tempMp3s.push(tempMp3);
+            const allowVoiceReply = control.voiceReplies !== false;
+            if (isIncomingVoice && allowVoiceReply) {
+                try {
+                    const cleanForTts = responseText.replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu, '');
+                    const ttsLang = isUrduScript(cleanForTts) ? 'ur' : 'en-US';
+                    const chunks = googleTTS.getAllAudioUrls(cleanForTts, {
+                        lang: ttsLang,
+                        slow: false,
+                        host: 'https://translate.google.com'
+                    });
+
+                    const tempMp3s = [];
+                    const stamp = Date.now();
+                    const tempOgg = path.join(__dirname, `temp_${stamp}.ogg`);
+                    const finalOgg = path.join(__dirname, `final_${stamp}.ogg`);
+
+                    for (let i = 0; i < chunks.length; i++) {
+                        const tempMp3 = path.join(__dirname, `temp_${stamp}_${i}.mp3`);
+                        const response = await axios.get(chunks[i].url, { responseType: 'arraybuffer' });
+                        fs.writeFileSync(tempMp3, Buffer.from(response.data));
+                        tempMp3s.push(tempMp3);
+                    }
+
+                    await new Promise((resolve, reject) => {
+                        let command = ffmpeg();
+                        tempMp3s.forEach((file) => { command = command.input(file); });
+                        command.on('end', resolve).on('error', reject).mergeToFile(tempOgg, __dirname);
+                    });
+
+                    await new Promise((resolve, reject) => {
+                        ffmpeg(tempOgg)
+                            .toFormat('ogg')
+                            .audioCodec('libopus')
+                            .on('end', resolve)
+                            .on('error', reject)
+                            .save(finalOgg);
+                    });
+
+                    const media = MessageMedia.fromFilePath(finalOgg);
+                    await client.sendMessage(from, media, { sendAudioAsVoice: true });
+
+                    tempMp3s.forEach((f) => { if (fs.existsSync(f)) fs.unlinkSync(f); });
+                    if (fs.existsSync(tempOgg)) fs.unlinkSync(tempOgg);
+                    if (fs.existsSync(finalOgg)) fs.unlinkSync(finalOgg);
+                } catch (ttsErr) {
+                    console.error('Voice TTS fallback to text:', ttsErr.message);
+                    await msg.reply(responseText);
                 }
-
-                await new Promise((resolve, reject) => {
-                    let command = ffmpeg();
-                    try {
-                        const ffmpegPath = require('ffmpeg-static');
-                        const ffprobePath = require('ffprobe-static').path;
-                        if (ffmpegPath) command.setFfmpegPath(ffmpegPath);
-                        if (ffprobePath) command.setFfprobePath(ffprobePath);
-                    } catch (e) {
-                        // Using system FFmpeg/FFprobe fallback
-                    }
-
-                    tempMp3s.forEach(file => { command = command.input(file); });
-                    command.on('end', resolve).on('error', (err) => {
-                        console.error('❌ FFmpeg Merge Error:', err.message);
-                        reject(err);
-                    }).mergeToFile(tempOgg, __dirname);
-                });
-
-                await new Promise((resolve, reject) => {
-                    let command = ffmpeg(tempOgg);
-                    try {
-                        const ffmpegPath = require('ffmpeg-static');
-                        const ffprobePath = require('ffprobe-static').path;
-                        if (ffmpegPath) command.setFfmpegPath(ffmpegPath);
-                        if (ffprobePath) command.setFfprobePath(ffprobePath);
-                    } catch (e) {
-                        // Using system FFmpeg/FFprobe fallback
-                    }
-                    command
-                        .toFormat('ogg')
-                        .audioCodec('libopus')
-                        .on('end', resolve)
-                        .on('error', (err) => {
-                            console.error('❌ FFmpeg Convert Error:', err.message);
-                            reject(err);
-                        })
-                        .save(finalOgg);
-                });
-
-                const media = MessageMedia.fromFilePath(finalOgg);
-                await client.sendMessage(from, media, { sendAudioAsVoice: true });
-                console.log(`✅ Sent full voice reply.`);
-
-                tempMp3s.forEach(f => { if(fs.existsSync(f)) fs.unlinkSync(f); });
-                if (fs.existsSync(tempOgg)) fs.unlinkSync(tempOgg);
-                if (fs.existsSync(finalOgg)) fs.unlinkSync(finalOgg);
-            } catch (ttsErr) {
-                console.error('❌ Voice Error:', ttsErr.message);
+            } else {
                 await msg.reply(responseText);
             }
-        } else {
-            await msg.reply(responseText);
-            console.log(`✅ Sent text reply: "${responseText}"`);
+
+            await recordMessageLog({
+                ...senderMeta,
+                incomingMessage: userMessage,
+                replyMessage: responseText,
+                type: isIncomingVoice ? 'voice' : 'text',
+                flaggedAbusive: wasAbusive,
+                timestamp: new Date().toISOString()
+            });
+
+            console.log(`Polite reply sent to ${senderMeta.senderName}: "${responseText}"`);
+        } catch (error) {
+            console.error('Message handling error:', error.message);
         }
+    });
 
-    } catch (error) {
-        console.error('❌ Error:', error.message);
-    }
-});
+    console.log('Starting WhatsApp Polite AI Bot...');
+    client.initialize();
+}
 
-console.log('Starting WhatsApp Bot (Voice & Language Fix Enabled)...');
-client.initialize();
+// Allow running HTTP server without launching Chrome when checking dashboard only
+if (process.env.DASHBOARD_ONLY !== '1') {
+    startWhatsAppClient();
+} else {
+    console.log('DASHBOARD_ONLY=1 set — skipping WhatsApp browser launch.');
+}
